@@ -1,6 +1,7 @@
 //! Music controls and synced lyrics above your account, for the source picked in the settings:
-//! Spotify (through the account connected to Discord) or a Jellyfin server.
+//! Spotify (through the account connected to Discord), Jellyfin or Cider.
 
+mod cider;
 mod jellyfin;
 mod lyrics;
 mod player;
@@ -43,6 +44,8 @@ use sunbird::plugin::{
    },
 };
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::{
    exports::sunbird::plugin::ui_handler::Event,
    player::{
@@ -56,14 +59,14 @@ use crate::{
 
 const POLL_MS: u64 = 5_000;
 const TICK_MS: u32 = 1_000;
+const CIDER_TICK_MS: u32 = 250;
+const CIDER_POSITION_MS: u64 = 1_000;
 /// How long to wait before asking again when the source isn't set up or refuses.
 const BACKOFF_MS: u64 = 5 * 60_000;
-/// Text settings change with every key typed, so Jellyfin is asked once typing stops.
+/// Source settings change with every key typed, so wait until typing stops.
 const TYPING_MS: u64 = 2_000;
 /// How long a source takes to report the new state after it acts.
 const SETTLE_MS: u32 = 400;
-/// How often the lyrics worker looks for a song without lyrics.
-const LYRICS_MS: u32 = 250;
 /// About what fits across the panel at the sidebar's usual width.
 const WRAP_CHARS: usize = 30;
 /// The player's title and artist line scroll sideways when they don't fit, a step every
@@ -125,6 +128,14 @@ fn setting(key: &str, kind: Kind) -> Spec {
          "Jellyfin user",
          Some("Follow only this user's music, best on a server you share"),
       ),
+      "ciderPort" => (
+         "Cider port",
+         Some("The port set in Cider's Connectivity settings"),
+      ),
+      "ciderApiToken" => (
+         "Cider API token",
+         Some("Made in Cider under Settings > Connectivity > API Tokens with Playback access"),
+      ),
       "showSpotifyControls" => (
          "Show music controls",
          Some("The player above your account (desktop only)"),
@@ -174,12 +185,15 @@ fn define_settings() {
          &[
             ("spotify", "Spotify (connected to Discord)"),
             ("jellyfin", "Jellyfin"),
+            ("cider", "Cider"),
          ],
          "spotify",
       ),
       setting("jellyfinServer", Kind::Text(String::new())),
       setting("jellyfinApiKey", Kind::Secret(String::new())),
       setting("jellyfinUser", Kind::Text(String::new())),
+      setting("ciderPort", Kind::Number(10767.0)),
+      setting("ciderApiToken", Kind::Secret(String::new())),
       switch("showSpotifyControls", true),
       switch("showSpotifyLyrics", false),
       switch("scrollTitles", true),
@@ -242,13 +256,14 @@ fn lyrics_on() -> bool {
 enum Source {
    Spotify,
    Jellyfin,
+   Cider,
 }
 
 fn source() -> Source {
-   if text("provider") == "jellyfin" {
-      Source::Jellyfin
-   } else {
-      Source::Spotify
+   match text("provider").as_str() {
+      "jellyfin" => Source::Jellyfin,
+      "cider" => Source::Cider,
+      _ => Source::Spotify,
    }
 }
 
@@ -260,11 +275,19 @@ fn jellyfin_config() -> jellyfin::Config {
    }
 }
 
+fn cider_config() -> cider::Config {
+   cider::Config {
+      port:      number("ciderPort"),
+      api_token: text("ciderApiToken"),
+   }
+}
+
 impl Source {
    const fn name(self) -> &'static str {
       match self {
          Self::Spotify => "Spotify",
          Self::Jellyfin => "Jellyfin",
+         Self::Cider => "Cider",
       }
    }
 
@@ -272,6 +295,14 @@ impl Source {
       match self {
          Self::Spotify => spotify::fetch_player().await,
          Self::Jellyfin => jellyfin::fetch_player(&jellyfin_config()).await,
+         Self::Cider => cider_config().fetch_player().await,
+      }
+   }
+
+   async fn fetch_lyrics(self, track: &Track) -> Option<Vec<lyrics::Line>> {
+      match self {
+         Self::Cider => cider_config().fetch_lyrics(track).await,
+         _ => None,
       }
    }
 
@@ -287,7 +318,6 @@ impl Source {
       });
       let restart = previous == Some(Previous::Restart)
          || (on("previousButtonRestartsTrack") && position() > 3000.0);
-      let config = jellyfin_config();
       match (self, hook) {
          (Self::Spotify, Hook::Toggle) if playing => spotify::pause().await,
          (Self::Spotify, Hook::Toggle) => spotify::play().await,
@@ -296,13 +326,20 @@ impl Source {
          (Self::Spotify, Hook::Previous) => spotify::previous().await,
          (Self::Spotify, Hook::Shuffle) => spotify::set_shuffle(!shuffle).await,
          (Self::Spotify, Hook::Repeat) => spotify::set_repeat(repeat.next()).await,
-         (Self::Jellyfin, Hook::Toggle) if playing => jellyfin::pause(&config).await,
-         (Self::Jellyfin, Hook::Toggle) => jellyfin::play(&config).await,
-         (Self::Jellyfin, Hook::Next) => jellyfin::next(&config).await,
-         (Self::Jellyfin, Hook::Previous) if restart => jellyfin::restart(&config).await,
-         (Self::Jellyfin, Hook::Previous) => jellyfin::previous(&config).await,
-         (Self::Jellyfin, Hook::Shuffle) => jellyfin::set_shuffle(&config, !shuffle).await,
-         (Self::Jellyfin, Hook::Repeat) => jellyfin::set_repeat(&config, repeat.next()).await,
+         (Self::Jellyfin, Hook::Toggle) if playing => jellyfin::pause(&jellyfin_config()).await,
+         (Self::Jellyfin, Hook::Toggle) => jellyfin::play(&jellyfin_config()).await,
+         (Self::Jellyfin, Hook::Next) => jellyfin::next(&jellyfin_config()).await,
+         (Self::Jellyfin, Hook::Previous) if restart => jellyfin::restart(&jellyfin_config()).await,
+         (Self::Jellyfin, Hook::Previous) => jellyfin::previous(&jellyfin_config()).await,
+         (Self::Jellyfin, Hook::Shuffle) => jellyfin::set_shuffle(&jellyfin_config(), !shuffle).await,
+         (Self::Jellyfin, Hook::Repeat) => jellyfin::set_repeat(&jellyfin_config(), repeat.next()).await,
+         (Self::Cider, Hook::Toggle) if playing => cider_config().pause().await,
+         (Self::Cider, Hook::Toggle) => cider_config().play().await,
+         (Self::Cider, Hook::Next) => cider_config().next().await,
+         (Self::Cider, Hook::Previous) if restart => cider_config().restart().await,
+         (Self::Cider, Hook::Previous) => cider_config().previous().await,
+         (Self::Cider, Hook::Shuffle) => cider_config().set_shuffle(!shuffle).await,
+         (Self::Cider, Hook::Repeat) => cider_config().set_repeat(repeat.next()).await,
          (_, Hook::Watch | Hook::Scroll | Hook::Lyrics) => Ok(()),
       }
    }
@@ -310,7 +347,9 @@ impl Source {
 
 fn message(failure: &Failure) -> String {
    match failure {
-      Failure::User(message) | Failure::RateLimited { message, .. } => message.clone(),
+      Failure::User(message) | Failure::Unavailable(message) | Failure::RateLimited { message, .. } => {
+         message.clone()
+      },
       Failure::Other(detail) => {
          write(Level::Error, detail);
          format!(
@@ -388,35 +427,62 @@ fn position() -> f64 {
          return 0.0;
       };
       // Clamped, so a clock set back doesn't run the position backwards.
-      #[expect(clippy::cast_precision_loss, reason = "milliseconds since the last check")]
       let elapsed = if player.is_playing {
-         now().saturating_sub(state.fetched_at) as f64
+         now().saturating_sub(state.fetched_at)
       } else {
-         0.0
+         0
       };
+      // Cider reports the same position between its roughly one-second clock updates.
+      let since_sample = if cider_lyrics_on() {
+         elapsed.min(CIDER_POSITION_MS)
+      } else {
+         elapsed
+      };
+      #[expect(clippy::cast_precision_loss, reason = "milliseconds since the last check")]
+      let since_sample = since_sample as f64;
       track
          .duration_ms
-         .min(player.progress_ms.unwrap_or(0.0) + elapsed)
+         .min(player.progress_ms.unwrap_or(0.0) + since_sample)
    })
 }
 
-/// Loads the playing song's lyrics whenever it has none yet, and redraws once they are in. It
-/// runs apart from the polls and presses, so a slow LRCLIB never holds up the controls.
+fn repeated_position(last: Option<&Player>, next: Option<&Player>) -> bool {
+   let (Some(last), Some(next)) = (last, next) else {
+      return false;
+   };
+   last.is_playing
+      && next.is_playing
+      && last.progress_ms.is_some()
+      && last.progress_ms == next.progress_ms
+      && last
+         .item
+         .as_ref()
+         .zip(next.item.as_ref())
+         .is_some_and(|(last, next)| last.key() == next.key())
+}
+
+/// Lets each song's lookup run on its own, so a slow request from an earlier song can finish
+/// without holding up the controls or the next song's lyrics.
+fn queue_lyrics() {
+   let track = current_track();
+   if lyrics::follow(track.as_ref()) && lyrics_on() {
+      defer(Hook::Lyrics.into(), 0);
+   }
+}
+
 async fn fetch_lyrics() {
-   loop {
-      if lyrics_on()
-         && let Some(track) = current_track()
-         && lyrics::load(&track).await
-      {
-         draw();
-      }
-      sleep(LYRICS_MS).await;
+   if lyrics_on()
+      && let Some(track) = current_track()
+      && lyrics::load(&track, source()).await
+   {
+      draw();
    }
 }
 
 /// Asks the source what plays now. `Ok(false)` when a newer refresh started meanwhile and this
 /// one's answer was dropped.
 async fn refresh() -> Result<bool, Failure> {
+   let checked_at = now();
    let mine = STATE.with_borrow_mut(|state| {
       state.refreshes += 1;
       state.refreshes
@@ -426,11 +492,23 @@ async fn refresh() -> Result<bool, Failure> {
       return Ok(false);
    }
    let next = next?;
+   let cider_lyrics = cider_lyrics_on();
    STATE.with_borrow_mut(|state| {
+      if !cider_lyrics || !repeated_position(state.player.as_ref(), next.as_ref()) {
+         state.fetched_at = now();
+      }
+      if cider_lyrics {
+         let poll = if next.as_ref().is_some_and(|player| player.is_playing) {
+            u64::from(CIDER_TICK_MS)
+         } else {
+            POLL_MS
+         };
+         state.next_check = checked_at + poll;
+      }
       state.player = next;
-      state.fetched_at = now();
       note_activity(state);
    });
+   queue_lyrics();
    draw();
    Ok(true)
 }
@@ -462,8 +540,8 @@ fn clock(ms: f64) -> String {
    format!("{}:{:02}", total / 60, total % 60)
 }
 
-fn chars(text: &str) -> usize {
-   text.chars().count()
+fn grapheme_count(text: &str) -> usize {
+   text.graphemes(true).count()
 }
 
 /// Breaks `text` between words into lines of at most `WRAP_CHARS`, and a longer word on its own.
@@ -471,7 +549,7 @@ fn wrap(text: &str) -> String {
    let mut lines = Vec::new();
    let mut line = String::new();
    for word in text.split_whitespace() {
-      if !line.is_empty() && chars(&line) + 1 + chars(word) > WRAP_CHARS {
+      if !line.is_empty() && grapheme_count(&line) + 1 + grapheme_count(word) > WRAP_CHARS {
          lines.push(std::mem::take(&mut line));
          line.push_str(word);
       } else {
@@ -480,11 +558,7 @@ fn wrap(text: &str) -> String {
          }
          line.push_str(word);
       }
-      while chars(&line) > WRAP_CHARS {
-         let cut = line
-            .char_indices()
-            .nth(WRAP_CHARS)
-            .map_or(line.len(), |(at, _)| at);
+      while let Some((cut, _)) = line.grapheme_indices(true).nth(WRAP_CHARS) {
          let rest = line.split_off(cut);
          lines.push(std::mem::replace(&mut line, rest));
       }
@@ -498,19 +572,23 @@ fn wrap(text: &str) -> String {
 /// A `WRAP_CHARS` window onto `text` looping round, or `text` itself when it fits. With scrolling
 /// off, `text` cut short.
 fn marquee(text: &str, step: usize) -> String {
-   if chars(text) <= WRAP_CHARS {
+   if grapheme_count(text) <= WRAP_CHARS {
       return text.to_owned();
    }
    if !on("scrollTitles") {
-      return text.chars().take(WRAP_CHARS - 1).chain(['\u{2026}']).collect();
+      return text.graphemes(true).take(WRAP_CHARS - 1).chain(["\u{2026}"]).collect();
    }
-   let round = text.chars().chain(MARQUEE_GAP.chars()).collect::<Vec<_>>();
+   let round = text
+      .graphemes(true)
+      .chain(MARQUEE_GAP.graphemes(true))
+      .collect::<Vec<_>>();
    let offset = (step % (round.len() + MARQUEE_HOLD)).saturating_sub(MARQUEE_HOLD);
    round
       .iter()
       .chain(round.iter())
       .skip(offset)
       .take(WRAP_CHARS)
+      .copied()
       .collect()
 }
 
@@ -691,7 +769,7 @@ fn rebuild() {
          panels.lyrics = add_panel(lyrics_on());
       }
    });
-   lyrics::forget_loaded();
+   queue_lyrics();
    draw();
 }
 
@@ -705,11 +783,13 @@ fn switch_source(wait: u64) {
       state.next_check = now() + wait;
       state.reported = None;
    });
+   lyrics::reset_loaded();
    draw();
 }
 
-// One loop asks the source every few seconds, and moves the progress and the lyric line on
-// every second in between. Another moves the marquee on, and a third loads lyrics.
+fn cider_lyrics_on() -> bool {
+   lyrics_on() && matches!(source(), Source::Cider)
+}
 
 async fn watch() {
    loop {
@@ -724,31 +804,38 @@ async fn watch() {
                      state.player = None;
                      note_activity(state);
                   });
+                  lyrics::follow(None);
                   draw();
                   report(failure);
                },
             }
          } else if STATE.with_borrow(|state| {
             state.player.as_ref().is_some_and(|player| player.is_playing)
-               || state.idle_since.is_some()
+               || (!cider_lyrics_on() && state.idle_since.is_some())
          }) {
             draw();
          }
       }
-      sleep(TICK_MS).await;
+      let playing = STATE.with_borrow(|state| state.player.as_ref().is_some_and(|player| player.is_playing));
+      sleep(if playing && cider_lyrics_on() { CIDER_TICK_MS } else { TICK_MS }).await;
    }
 }
 
-/// Rate limited: waits out the shared pause, quietly. The source not set up or refusing: says
-/// why, and asks again much later. Anything else is retried on the next poll.
+/// Waits out rate limits quietly. Connection failures use the normal poll delay. Problems
+/// the user can fix are shown once and retried much later.
 fn report(failure: Failure) {
+   let backoff = if matches!(failure, Failure::Unavailable(_)) {
+      POLL_MS
+   } else {
+      BACKOFF_MS
+   };
    match failure {
       Failure::RateLimited { until, .. } => {
          STATE.with_borrow_mut(|state| state.next_check = state.next_check.max(until));
       },
-      Failure::User(message) => {
+      Failure::User(message) | Failure::Unavailable(message) => {
          let fresh = STATE.with_borrow_mut(|state| {
-            state.next_check = now() + BACKOFF_MS;
+            state.next_check = now() + backoff;
             let fresh = state.reported.as_ref() != Some(&message);
             state.reported = Some(message.clone());
             fresh
@@ -782,7 +869,7 @@ async fn scroll() {
          continue;
       }
       let (title, subtitle) = player_text(&track);
-      if chars(&title) <= WRAP_CHARS && chars(&subtitle) <= WRAP_CHARS {
+      if grapheme_count(&title) <= WRAP_CHARS && grapheme_count(&subtitle) <= WRAP_CHARS {
          continue;
       }
       STATE.with_borrow_mut(|state| state.marquee += 1);
@@ -800,8 +887,8 @@ struct MusicControls;
 #[sunbird_sdk::plugin(
    tags: Hook,
    grants: [discord_read, http],
-   description: "Spotify or Jellyfin controls and lyrics above your account, like MusicControls",
-   version: "0.3.1",
+   description: "Spotify, Jellyfin or Cider controls and lyrics above your account, like MusicControls",
+   version: "0.3.2",
    author: "verstummter",
    // 0.6.8, the first Sunbird whose panels draw cover art without crashing on Discord 2383+.
    min_sunbird: "2026.12.04.0009",
@@ -816,7 +903,6 @@ impl Plugin for MusicControls {
       rebuild();
       defer(Hook::Watch.into(), 0);
       defer(Hook::Scroll.into(), 0);
-      defer(Hook::Lyrics.into(), 0);
       Ok(())
    }
 
@@ -846,6 +932,11 @@ impl Plugin for MusicControls {
                switch_source(TYPING_MS);
             }
          },
+         "ciderPort" | "ciderApiToken" => {
+            if matches!(source(), Source::Cider) {
+               switch_source(TYPING_MS);
+            }
+         },
          "showSpotifyControls" | "showSpotifyLyrics" | "lyricsPosition" => rebuild(),
          "showMusicNoteOnNoLyrics" | "lyricDelay" | "idleTimeout" | "scrollTitles" => draw(),
          _ => {},
@@ -855,6 +946,8 @@ impl Plugin for MusicControls {
    async fn setting_pressed(key: String) {
       if key == "purgeLyricsCache" {
          lyrics::purge();
+         queue_lyrics();
+         draw();
          toast("Lyrics cache purged");
       }
    }

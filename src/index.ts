@@ -1,13 +1,18 @@
 // Music controls and synced lyrics above your account, for the source picked in the settings:
-// Spotify (through the account connected to Discord) or a Jellyfin server.
+// Spotify (through the account connected to Discord), Jellyfin or Cider.
 
+import { countGraphemes, splitGraphemes } from "unicode-segmenter/grapheme";
+
+import { cider } from "./cider";
 import { jellyfin } from "./jellyfin";
-import { isObject, ProviderError, RateLimited, type Player, type Provider, type Repeat, type Track } from "./player";
+import { isObject, ProviderError, RateLimited, Unavailable, type Line, type Player, type Provider, type Repeat, type Track } from "./player";
 import { spotify } from "./spotify";
 
 const LYRICS = "https://lrclib.net/api";
 const POLL_MS = 5_000;
 const TICK_MS = 1_000;
+const CIDER_TICK_MS = 250;
+const CIDER_POSITION_MS = 1_000;
 // How long to wait before asking again when the source isn't set up or refuses.
 const BACKOFF_MS = 5 * 60_000;
 const LYRICS_KEPT = 20;
@@ -19,11 +24,6 @@ const LRCLIB_PAUSE_MS = 60_000;
 // The panels draw on desktop only; on phones nothing is polled or looked up.
 const DRAWS = phoenix.platform === "windows" || phoenix.platform === "linux" || phoenix.platform === "macos";
 
-interface Line {
-  time: number;
-  text: string;
-}
-
 // The keys still say Spotify from before there were other sources, so saved choices carry over.
 const settings = phoenix.settings.define({
   provider: {
@@ -32,6 +32,7 @@ const settings = phoenix.settings.define({
     options: [
       { value: "spotify", label: "Spotify (connected to Discord)" },
       { value: "jellyfin", label: "Jellyfin" },
+      { value: "cider", label: "Cider" },
     ],
     default: "spotify",
     onChange: () => switchSource(),
@@ -56,6 +57,20 @@ const settings = phoenix.settings.define({
     description: "Follow only this user's music, best on a server you share",
     default: "",
     onChange: () => jellyfinChanged(),
+  },
+  ciderPort: {
+    type: "number",
+    title: "Cider port",
+    description: "The port set in Cider's Connectivity settings",
+    default: 10767,
+    onChange: () => ciderChanged(),
+  },
+  ciderApiToken: {
+    type: "secret",
+    title: "Cider API token",
+    description: "Made in Cider under Settings > Connectivity > API Tokens with Playback access",
+    default: "",
+    onChange: () => ciderChanged(),
   },
   showSpotifyControls: {
     type: "switch",
@@ -129,10 +144,10 @@ const settings = phoenix.settings.define({
     onPress() {
       lyricsCache.clear();
       cacheGeneration++;
-      lyricsFor = undefined;
-      failedFor = undefined;
+      resetLyrics();
       phoenix.ui.toast("Lyrics cache purged");
-      void loadLyrics().then(draw);
+      draw();
+      void loadLyrics();
     },
   },
 });
@@ -143,7 +158,13 @@ const jellyfinSource = jellyfin(() => ({
   user: settings.jellyfinUser,
 }));
 
+const ciderSource = cider(() => ({
+  port: settings.ciderPort,
+  apiToken: settings.ciderApiToken,
+}));
+
 function provider(): Provider {
+  if (settings.provider === "cider") return ciderSource;
   return settings.provider === "jellyfin" ? jellyfinSource : spotify;
 }
 
@@ -174,7 +195,15 @@ function position(): number {
   if (!state?.item) return 0;
   // Clamped, so a clock set back doesn't run the position backwards.
   const elapsed = state.is_playing ? Math.max(0, Date.now() - fetchedAt) : 0;
-  return Math.min(state.item.duration_ms, (state.progress_ms ?? 0) + elapsed);
+  // Cider reports the same position between its roughly one-second clock updates.
+  const sinceSample = ciderLyricsOn() ? Math.min(elapsed, CIDER_POSITION_MS) : elapsed;
+  return Math.min(state.item.duration_ms, (state.progress_ms ?? 0) + sinceSample);
+}
+
+function repeatedPosition(last: Player | null, next: Player | null): boolean {
+  if (!last?.is_playing || !next?.is_playing || !last.item || !next.item) return false;
+  return last.progress_ms !== null && last.progress_ms === next.progress_ms &&
+    trackKey(last.item) === trackKey(next.item);
 }
 
 // Refreshes overlap (a poll and the one after a button press), so only the newest one started
@@ -184,6 +213,7 @@ let refreshes = 0;
 // Resolves to false when a newer refresh started meanwhile and this one's answer was dropped.
 async function refresh(): Promise<boolean> {
   const mine = ++refreshes;
+  const checkedAt = Date.now();
   let next: Player | null;
   try {
     next = await provider().fetchPlayer();
@@ -192,12 +222,14 @@ async function refresh(): Promise<boolean> {
     throw err;
   }
   if (mine !== refreshes) return false;
+  const ciderLyrics = ciderLyricsOn();
+  if (!ciderLyrics || !repeatedPosition(state, next)) fetchedAt = Date.now();
   state = next;
-  fetchedAt = Date.now();
+  if (ciderLyrics) nextCheck = checkedAt + (state?.is_playing ? CIDER_TICK_MS : POLL_MS);
   noteActivity();
   draw();
-  // Lyrics draw when they arrive, so a slow LRCLIB never holds up the controls.
-  void loadLyrics().then(draw);
+  // Lyrics draw when they arrive, so a slow lookup never holds up the controls.
+  void loadLyrics();
   return true;
 }
 
@@ -338,6 +370,13 @@ let retryAt = 0;
 // song, or one from before a purge, is dropped).
 let loads = 0;
 
+function resetLyrics() {
+  loads++;
+  lyricsFor = undefined;
+  failedFor = undefined;
+  shown = undefined;
+}
+
 async function loadLyrics() {
   const track = state?.item;
   if (!DRAWS || !track || !settings.showSpotifyLyrics) return;
@@ -346,8 +385,13 @@ async function loadLyrics() {
   const mine = ++loads;
   lyricsFor = key;
   try {
-    const found = await fetchLyrics(track);
-    if (mine === loads) shown = { key, lines: found };
+    const native = await provider().fetchLyrics?.(track);
+    if (mine !== loads) return;
+    const found = native ?? await fetchLyrics(track);
+    if (mine === loads) {
+      shown = { key, lines: found };
+      draw();
+    }
   } catch (err) {
     phoenix.log.warn("music-controls: lyrics:", err);
     if (mine === loads) {
@@ -428,15 +472,15 @@ let marqueeStep = 0;
 let marqueeFor: string | undefined;
 
 function overflows(text: string): boolean {
-  return [...text].length > WRAP_CHARS;
+  return countGraphemes(text) > WRAP_CHARS;
 }
 
 // A WRAP_CHARS window onto `text` looping round, or `text` itself when it fits. With scrolling
 // off, `text` cut short.
 function marquee(text: string): string {
   if (!overflows(text)) return text;
-  if (!settings.scrollTitles) return [...text].slice(0, WRAP_CHARS - 1).join("") + "\u2026";
-  const loop = [...text, ...MARQUEE_GAP];
+  if (!settings.scrollTitles) return [...splitGraphemes(text)].slice(0, WRAP_CHARS - 1).join("") + "\u2026";
+  const loop = [...splitGraphemes(text), ...MARQUEE_GAP];
   const offset = Math.max(0, (marqueeStep % (loop.length + MARQUEE_HOLD)) - MARQUEE_HOLD);
   return [...loop, ...loop].slice(offset, offset + WRAP_CHARS).join("");
 }
@@ -504,20 +548,20 @@ const WRAP_CHARS = 30;
 // Breaks `text` between words into lines of at most WRAP_CHARS, and a longer word on its own.
 function wrap(text: string): string {
   const lines: string[] = [];
-  let line = "";
+  let line: string[] = [];
   for (const word of text.split(/\s+/).filter(Boolean)) {
-    if (line && line.length + 1 + word.length > WRAP_CHARS) {
-      lines.push(line);
-      line = word;
-    } else {
-      line = line ? `${line} ${word}` : word;
+    const letters = [...splitGraphemes(word)];
+    if (line.length && line.length + 1 + letters.length > WRAP_CHARS) {
+      lines.push(line.join(""));
+      line = [];
     }
+    if (line.length) line.push(" ");
+    line = line.concat(letters);
     while (line.length > WRAP_CHARS) {
-      lines.push(line.slice(0, WRAP_CHARS));
-      line = line.slice(WRAP_CHARS);
+      lines.push(line.splice(0, WRAP_CHARS).join(""));
     }
   }
-  if (line) lines.push(line);
+  if (line.length) lines.push(line.join(""));
   return lines.join("\n");
 }
 
@@ -553,7 +597,8 @@ function rebuild() {
   player?.update(null);
   lyricsPanel?.update(null);
   lyricsFor = undefined;
-  void loadLyrics().then(draw);
+  draw();
+  void loadLyrics();
 }
 
 // One loop: asks the source every few seconds, and moves the progress and the lyric line on
@@ -576,14 +621,23 @@ function switchSource(wait = 0) {
   idleSince = null;
   nextCheck = Date.now() + wait;
   reported = undefined;
+  resetLyrics();
   draw();
 }
 
-// Text settings change with every key typed, so Jellyfin is asked once typing stops.
+// Source settings change with every key typed, so wait until typing stops.
 const TYPING_MS = 2_000;
 
 function jellyfinChanged() {
   if (settings.provider === "jellyfin") switchSource(TYPING_MS);
+}
+
+function ciderChanged() {
+  if (settings.provider === "cider") switchSource(TYPING_MS);
+}
+
+function ciderLyricsOn(): boolean {
+  return settings.provider === "cider" && settings.showSpotifyLyrics;
 }
 
 async function watch() {
@@ -601,13 +655,12 @@ async function watch() {
           state = null;
           noteActivity();
           draw();
-          // Rate limited: wait out the shared pause, quietly. The source not set up or
-          // refusing: say why, and ask again much later. Anything else, like Discord not
-          // having a session yet right after start, is retried soon.
+          // Wait out rate limits quietly. Connection failures use the normal poll delay.
+          // Problems the user can fix are shown once and retried much later.
           if (err instanceof RateLimited) {
             nextCheck = Math.max(nextCheck, err.until);
           } else if (err instanceof ProviderError) {
-            nextCheck = Date.now() + BACKOFF_MS;
+            nextCheck = Date.now() + (err instanceof Unavailable ? POLL_MS : BACKOFF_MS);
             if (err.message !== reported) {
               reported = err.message;
               phoenix.log.warn("music-controls:", err.message);
@@ -615,11 +668,11 @@ async function watch() {
             }
           }
         }
-      } else if (state?.is_playing || idleSince !== null) {
+      } else if (state?.is_playing || (!ciderLyricsOn() && idleSince !== null)) {
         draw();
       }
     }
-    await phoenix.sleep(TICK_MS);
+    await phoenix.sleep(state?.is_playing && ciderLyricsOn() ? CIDER_TICK_MS : TICK_MS);
   }
 }
 

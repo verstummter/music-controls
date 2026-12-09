@@ -3,6 +3,11 @@
 
 export type Repeat = "off" | "context" | "track";
 
+export interface Line {
+  time: number;
+  text: string;
+}
+
 export interface Track {
   id: string | null;
   name: string;
@@ -29,6 +34,7 @@ export interface Provider {
   name: string;
   // Null when nothing is playing.
   fetchPlayer(): Promise<Player | null>;
+  fetchLyrics?(track: Track): Promise<Line[] | null>;
   play(): Promise<void>;
   pause(): Promise<void>;
   next(): Promise<void>;
@@ -41,6 +47,8 @@ export interface Provider {
 
 // A problem the user can act on; its message is shown as is.
 export class ProviderError extends Error { }
+// The source may be starting or restarting, so try again on the normal poll.
+export class Unavailable extends ProviderError { }
 // The source answered 429; every request waits out the pause, which ends at `until`.
 export class RateLimited extends ProviderError {
   constructor(
